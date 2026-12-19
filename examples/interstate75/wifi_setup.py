@@ -533,3 +533,4 @@ small { color: #666; }
 </script>
 </body></html>
 """
+_PAGE = _PAGE.encode() # pre-encoded once so serving it doesn't copy it per request

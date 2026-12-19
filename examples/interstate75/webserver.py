@@ -23,7 +23,9 @@ _routes = {} # (method, path) -> handler(body_bytes, query_string) -> (status, c
 
 def route(method, path, handler):
     """Register a handler. The handler receives (body_bytes, query_string) and
-    returns (status_code, content_type, body). `body` may be str or bytes.
+    returns (status_code, content_type, body). `body` may be str, bytes, or a
+    list/tuple of str/bytes chunks - chunks are sent one after another and never
+    joined, so a large page can be served without one big contiguous allocation.
     """
     _routes[(method.upper(), path)] = handler
 
@@ -120,9 +122,8 @@ def _handle(conn):
         _send(conn, 404, "text/plain", f"No route for {method} {path}")
         return
 
-    # Handlers can need large contiguous allocations (the dashboard page is a
-    # single ~23KB string); collect first so heap fragmentation from the main
-    # loop doesn't fail them with MemoryError.
+    # Handlers can still need moderately large allocations (JSON for /status,
+    # /history); collect first so garbage from the main loop is reclaimed.
     gc.collect()
 
     try:
@@ -150,20 +151,26 @@ def _parse_headers(block):
 
 
 def _send(conn, status, content_type, body):
-    if isinstance(body, str):
-        body = body.encode()
+    # Encode chunk-by-chunk: big static pages are pre-encoded bytes (no copy
+    # here) and only the small dynamic pieces get encoded per request.
+    if isinstance(body, (list, tuple)):
+        chunks = [c.encode() if isinstance(c, str) else c for c in body]
+    else:
+        chunks = (body.encode() if isinstance(body, str) else body,)
+    length = 0
+    for c in chunks:
+        length += len(c)
     status_text = {200: "OK", 400: "Bad Request", 404: "Not Found",
                    413: "Payload Too Large", 500: "Internal Server Error"}.get(status, "")
     header = (
         f"HTTP/1.0 {status} {status_text}\r\n"
         f"Content-Type: {content_type}\r\n"
-        f"Content-Length: {len(body)}\r\n"
+        f"Content-Length: {length}\r\n"
         f"Connection: close\r\n\r\n"
     ).encode()
-    # Two sends rather than one: `header + body` would allocate a full copy of
-    # the response, and large bodies (dashboard, /logs) can fail that allocation
-    # on a fragmented heap.
+    # Separate sends rather than one joined buffer: joining would allocate a
+    # full copy of the response, and large bodies (dashboard, /logs) can fail
+    # that allocation on a fragmented heap.
     conn.sendall(header)
-    conn.sendall(body)
-
-
+    for c in chunks:
+        conn.sendall(c)

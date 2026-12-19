@@ -440,7 +440,8 @@ summary[role="button"] { font-size: 0.875rem; }
 """
 
 _PAGE = (_PAGE.replace("__FAVICON__", _FAVICON).replace("__PICO__", _PICO_CSS)
-         .replace("__LEAFLET_CSS__", _LEAFLET_CSS).replace("__LEAFLET_JS__", _LEAFLET_JS))
+         .replace("__LEAFLET_CSS__", _LEAFLET_CSS).replace("__LEAFLET_JS__", _LEAFLET_JS)
+         .encode()) # pre-encoded once so serving it doesn't copy ~19KB per request
 
 
 def render():

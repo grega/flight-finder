@@ -606,15 +606,25 @@ _HEAD = (
 )
 
 
+# Pre-encode the static parts once at import, while the heap is fresh. Built
+# per request, the page needed one ~24KB contiguous string (plus intermediate
+# copies from `+` and a second copy from .encode() in the webserver); after
+# hours of uptime the heap is too fragmented for that and / failed with
+# "memory allocation failed". Now only the small JSON snapshot is per-request.
+_HEAD = _HEAD.encode()
+_SCRIPT = ('<script>' + _SCRIPT + '</script></body></html>').encode()
+
+
 def render_status_html(info):
-    """Render the page shell with the status info (same shape as /status JSON)
-    embedded for first paint. All further updates are client-side via /status."""
+    """Render the page with the status info (same shape as /status JSON)
+    embedded for first paint. All further updates are client-side via /status.
+
+    Returns a tuple of chunks for webserver._send to stream, not one string."""
     # Escape '<' so the embedded JSON can never terminate the <script> early or inject markup (json.dumps does not escape '<' by default)
     initial = json.dumps(info).replace("<", "\\u003c")
     return (
-        _HEAD
-        + '<script>window.__INITIAL__=' + initial
-        + ';window.__REFRESH_MS__=' + str(_REFRESH_SECONDS * 1000) + ';</script>'
-        + '<script>' + _SCRIPT + '</script>'
-        + '</body></html>'
+        _HEAD,
+        '<script>window.__INITIAL__=' + initial
+        + ';window.__REFRESH_MS__=' + str(_REFRESH_SECONDS * 1000) + ';</script>',
+        _SCRIPT,
     )
