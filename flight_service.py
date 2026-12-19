@@ -525,7 +525,7 @@ def _render_fleet_html(devices, canary_id=None, logs_index=None,
         "<meta http-equiv=refresh content=30>"
         "<title>Flight Finder fleet</title><style>"
         "body{font-family:system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1c1e21}"
-        "main{max-width:72rem;margin:0 auto;padding:1.2rem}"
+        "main{max-width:78rem;margin:0 auto;padding:1.2rem}"
         "h1{font-size:1.3rem;margin:0 0 0.2rem}"
         ".sub{color:#666;font-size:0.85rem;margin:0 0 1rem}"
         "#msg{min-height:1.3em;margin:0 0 0.8rem;font-size:0.85rem}"
