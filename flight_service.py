@@ -689,7 +689,7 @@ _FLEET_JS = r"""
   if(promote){
     promote.addEventListener('click', function(){
       var version = promote.getAttribute('data-version');
-      if(!confirm("Promote " + version + " to the WHOLE fleet? Every non-canary device " +
+      if(!confirm("Promote " + version + " to the whole fleet? Every non-canary device " +
         "updates on its next check-in. Confirm you've verified it on the canary first.")){ return; }
       promote.disabled = true;
       post('/fleet/promote', {})
