@@ -192,7 +192,8 @@ Updates are **pull-based**: the device compares its running `VERSION` to a targe
 
 **How the device updates safely** (all reusing existing primitives):
 
-- **Download + verify.** Each changed module is fetched to a `.ota` temp file, checked against the manifest's sha256 (or crc32 where the firmware lacks `hashlib`), and compile-checked - *all* files must pass before anything is swapped.
+- **Download + verify.** Each changed module is streamed to a `.ota` temp file in small chunks (never held in RAM whole, so a long-running device with a fragmented heap can still update), checked against the manifest's sha256 (or crc32 where the firmware lacks `hashlib`), and compile-checked - *all* files must pass before anything is swapped. If the device can't spare the memory to compile a module it skips that check; the service already compile-checks every module at publish time, and auto-rollback covers the rest.
+- **Failures are visible.** If an attempt fails, the device reports why on its next check-in and `/fleet` shows it under the device's version ("update failed: ..."). It retries every check-in, and the message clears once an update succeeds.
 - **Atomic swap.** Files are `os.rename()`d into place (`main.py` last), after writing an `ota_pending` marker so an interrupted swap is still caught on the next boot.
 - **Auto-rollback.** If the new code crash-loops on boot, `main.py` restores the pre-update modules from the on-device backup, records the bad version in `ota_failed.txt` (so the device won't immediately re-pull it), and comes back on the last-good version - no physical visit needed. A healthy boot commits the update and clears the backup. `main.py`'s [recovery mode](#recovery-mode) is the final net if rollback itself can't help.
 

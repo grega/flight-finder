@@ -169,7 +169,9 @@ def _recovery(exc, reboot_after_s=None):
         fd = sys.modules.get("flight_display")
         if fd is not None:
             try:
-                report += "\n--- captured log ---\n" + bytes(fd._log_buffer.buf).decode()
+                log_text = getattr(fd, "_log_text", None)  # absent on pre-1.0.3 builds
+                report += "\n--- captured log ---\n" + (
+                    log_text() if log_text else bytes(fd._log_buffer.buf).decode())
             except Exception:
                 pass
         return (200, "text/plain; charset=utf-8", report)

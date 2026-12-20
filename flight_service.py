@@ -322,6 +322,9 @@ def get_flights_in_radius():
         return jsonify({"error": f"Server error: {str(e)}"}), 500
 
 
+_OTA_ERROR_MAX_CHARS = 300
+
+
 @app.route('/device/checkin', methods=['POST'])
 def device_checkin():
     """Device-management check-in, separate from the flight endpoints so the
@@ -339,9 +342,15 @@ def device_checkin():
     device_id = body.get("device_id") or body.get("label") or ip
     version = body.get("version")
 
+    # Why the device's last OTA attempt failed (None once one succeeds), so a
+    # stuck update shows on /fleet instead of failing silently on the device.
+    ota_error = body.get("ota_error")
+    if ota_error is not None:
+        ota_error = str(ota_error)[:_OTA_ERROR_MAX_CHARS]
+
     try:
         fleet_store.record(device_id, body.get("label"), version, ip,
-                           body.get("lan_ip"), body.get("ota_failed"))
+                           body.get("lan_ip"), body.get("ota_failed"), ota_error)
         # Attribute the key to this device (no-op for the grandfathered env key).
         # Done here, on the ~5 min check-in, rather than on every flight poll.
         fleet_store.touch_api_key(request.headers.get('X-API-Key'), device_id)
@@ -489,6 +498,10 @@ def _render_fleet_html(devices, canary_id=None, logs_index=None,
             target = canary_version if is_canary else fleet_version
             drift = (f' <span class=warn title="target">&rarr; {escape(str(target))}</span>'
                      ) if target and dver != "?" and dver != target else ""
+            ota_error = d.get("ota_error")
+            if ota_error:
+                drift += (f'<div class=warn title="last OTA attempt failed; retries each check-in">'
+                          f'⚠ update failed: {escape(str(ota_error))}</div>')
             lan = d.get("lan_ip")
             lan_cell = (f'<a href="http://{escape(str(lan))}/" target=_blank rel=noopener>'
                         f'{escape(str(lan))}</a>') if lan else ""

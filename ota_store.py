@@ -90,6 +90,14 @@ def publish(version, files):
     for name in files:
         if not _is_safe_name(name):
             raise PublishError(f"unsafe file name: {name!r}", 400)
+    # Catch syntax errors here, before any device downloads the build: on a
+    # low-memory device the on-device compile check can be skipped.
+    for name, content in files.items():
+        if name.endswith(".py"):
+            try:
+                compile(content, name, "exec")
+            except (SyntaxError, ValueError) as e:
+                raise PublishError(f"{name} does not compile: {e}", 400)
 
     current = current_version()
     if current is not None and new_tuple <= _parse_version(current):

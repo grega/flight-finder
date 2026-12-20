@@ -58,6 +58,7 @@ def init_db():
                 last_ip       TEXT,
                 lan_ip        TEXT,
                 ota_failed    TEXT,
+                ota_error     TEXT,
                 first_seen    TEXT,
                 last_seen     TEXT,
                 request_count INTEGER NOT NULL DEFAULT 0
@@ -67,6 +68,7 @@ def init_db():
         # Bring an existing (pre-fleet-OTA) devices table up to date.
         _ensure_column(conn, "devices", "lan_ip", "TEXT")
         _ensure_column(conn, "devices", "ota_failed", "TEXT")
+        _ensure_column(conn, "devices", "ota_error", "TEXT")
 
         conn.execute(
             """
@@ -106,27 +108,31 @@ def init_db():
         )
 
 
-def record(device_id, label, version, ip, lan_ip=None, ota_failed=None):
+def record(device_id, label, version, ip, lan_ip=None, ota_failed=None, ota_error=None):
     """Upsert a device's heartbeat: create it on first sighting, otherwise
     refresh its details and bump request_count. first_seen is never overwritten.
-    lan_ip/ota_failed are optional (older callers omit them)."""
+    lan_ip/ota_failed/ota_error are optional (older callers omit them).
+    ota_error is why the device's last OTA attempt failed, cleared (None) once
+    one succeeds."""
     now = _now()
     with _connect() as conn:
         conn.execute(
             """
             INSERT INTO devices (device_id, label, version, last_ip, lan_ip,
-                                 ota_failed, first_seen, last_seen, request_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                                 ota_failed, ota_error, first_seen, last_seen,
+                                 request_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             ON CONFLICT(device_id) DO UPDATE SET
                 label         = excluded.label,
                 version       = excluded.version,
                 last_ip       = excluded.last_ip,
                 lan_ip        = excluded.lan_ip,
                 ota_failed    = excluded.ota_failed,
+                ota_error     = excluded.ota_error,
                 last_seen     = excluded.last_seen,
                 request_count = request_count + 1
             """,
-            (device_id, label, version, ip, lan_ip, ota_failed, now, now),
+            (device_id, label, version, ip, lan_ip, ota_failed, ota_error, now, now),
         )
 
 
@@ -134,7 +140,7 @@ def list_devices():
     """All known devices, most-recently-seen first."""
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT device_id, label, version, last_ip, lan_ip, ota_failed, "
+            "SELECT device_id, label, version, last_ip, lan_ip, ota_failed, ota_error, "
             "first_seen, last_seen, request_count FROM devices ORDER BY last_seen DESC"
         ).fetchall()
     return [dict(row) for row in rows]

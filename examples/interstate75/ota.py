@@ -6,6 +6,10 @@ downloads each changed module, verifies its checksum and that it compiles, and
 only then swaps them in (main.py last) - writing an `ota_pending` marker *before*
 the swap so main.py's boot rollback catches even an interrupted swap.
 
+Files are streamed to flash and checksummed in _CHUNK-sized pieces, never held
+in RAM whole: after long uptime the heap is too fragmented for a ~50KB block,
+and a whole-file download then failed every check-in until a reboot.
+
 This module never imports flight_display (avoids a cycle, and keeps the updater
 independent). The *rollback* on a crash-looping update lives in main.py, self-
 contained, so it works even if a bad update broke this file.
@@ -54,31 +58,61 @@ def _http_get(url, headers):
         return urequests.get(url, headers=headers)  # older urequests: no timeout kwarg
 
 
-def _sha256_hex(data):
-    return hexlify(hashlib.sha256(data).digest()).decode()
+class _Digest:
+    """Incremental checksum against one manifest entry: sha256 if the firmware
+    has it, else crc32, else size alone as a last resort."""
 
+    def __init__(self, entry):
+        self.entry = entry
+        self.size = 0
+        self.crc = 0
+        self.sha = hashlib.sha256() if (_HAS_SHA256 and entry.get("sha256")) else None
 
-def _crc32_hex(data):
-    return "%08x" % (binascii.crc32(data) & 0xffffffff)
+    def update(self, data):
+        self.size += len(data)
+        if self.sha is not None:
+            self.sha.update(data)
+        else:
+            self.crc = binascii.crc32(data, self.crc)
 
-
-def _checksum_ok(data, entry):
-    if _HAS_SHA256 and entry.get("sha256"):
-        return _sha256_hex(data) == entry["sha256"]
-    if entry.get("crc32"):
-        return _crc32_hex(data) == entry["crc32"]
-    return len(data) == entry.get("size")  # last resort
+    def ok(self):
+        entry = self.entry
+        if entry.get("size") is not None and self.size != entry["size"]:
+            return False
+        if self.sha is not None:
+            return hexlify(self.sha.digest()).decode() == entry["sha256"]
+        if entry.get("crc32"):
+            return "%08x" % (self.crc & 0xffffffff) == entry["crc32"]
+        return entry.get("size") is not None
 
 
 def _local_matches(entry):
     """True if the on-disk file already equals the manifest entry."""
-    name = entry["name"]
+    digest = _Digest(entry)
+    buf = bytearray(_CHUNK)
+    view = memoryview(buf)
     try:
-        with open(name, "rb") as f:
-            data = f.read()
+        with open(entry["name"], "rb") as f:
+            while True:
+                n = f.readinto(buf)
+                if not n:
+                    break
+                digest.update(view[:n])
     except OSError:
         return False  # missing -> needs download
-    return _checksum_ok(data, entry)
+    return digest.ok()
+
+
+def _copy(src_path, dst_path):
+    buf = bytearray(_CHUNK)
+    view = memoryview(buf)
+    with open(src_path, "rb") as src:
+        with open(dst_path, "wb") as dst:
+            while True:
+                n = src.readinto(buf)
+                if not n:
+                    break
+                dst.write(view[:n])
 
 
 def read_failed():
@@ -106,30 +140,49 @@ def _clean_temp():
         pass
 
 
+def _compile_check(path, name):
+    """None if `path` compiles, else the reason. compile() needs the whole source
+    as one string; if the heap can't spare that, skip the check rather than block
+    the update - the checksum already matched the published file (which the
+    service compile-checks at publish), and main.py rolls back a build that
+    fails to boot."""
+    gc.collect()
+    try:
+        with open(path) as f:
+            source = f.read()
+        compile(source, name, "exec")
+    except MemoryError:
+        print(f"OTA: {name} compile check skipped (low memory); checksum OK")
+    except Exception as e:
+        return f"{name} does not compile: {e}"
+    return None
+
+
 def _download_verify(base_url, api_key, entry):
-    """Download one module to `<name>.ota`, verify checksum + that it compiles.
-    Returns True on success. One file in RAM at a time to bound heap."""
+    """Stream one module to `<name>.ota`, checksumming as it arrives, then check
+    it compiles. Returns None on success, else the reason it failed."""
     name = entry["name"]
     gc.collect()
     resp = _http_get(base_url + "/ota/file/" + name, {"X-API-Key": api_key})
     try:
         if resp.status_code != 200:
-            print(f"OTA: {name} HTTP {resp.status_code}")
-            return False
-        data = resp.content
+            return f"{name}: HTTP {resp.status_code}"
+        digest = _Digest(entry)
+        raw = resp.raw
+        with open(name + ".ota", "wb") as f:
+            while True:
+                chunk = raw.read(_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                f.write(chunk)
     finally:
         resp.close()
-    if not _checksum_ok(data, entry):
-        print(f"OTA: {name} checksum mismatch")
-        return False
-    try:
-        compile(data.decode(), name, "exec")
-    except Exception as e:
-        print(f"OTA: {name} does not compile: {e}")
-        return False
-    with open(name + ".ota", "wb") as f:
-        f.write(data)
-    return True
+    if not digest.ok():
+        return f"{name}: checksum mismatch ({digest.size} bytes received)"
+    if name.endswith(".py"):
+        return _compile_check(name + ".ota", name)
+    return None
 
 
 def _swap_order(changed):
@@ -146,8 +199,10 @@ def _write_pending(version):
 
 def apply_update(base_url, api_key, target_version, on_status=None):
     """Fetch the manifest and, if there's a newer verified build, install it.
-    Returns 'updated' (caller should reboot), or a reason string otherwise.
-    Never raises - a failed update must not disrupt the display."""
+    Returns 'updated' (caller should reboot), 'uptodate' or 'skipped-failed', or
+    otherwise a short description of why the update failed (reported to the
+    service on the next check-in). Never raises - a failed update must not
+    disrupt the display."""
     def status(msg):
         print("OTA:", msg)
         if on_status:
@@ -159,7 +214,7 @@ def apply_update(base_url, api_key, target_version, on_status=None):
         resp = _http_get(base_url + "/ota/manifest", {"X-API-Key": api_key})
         try:
             if resp.status_code != 200:
-                return "no-manifest"
+                return f"manifest HTTP {resp.status_code}"
             manifest = resp.json()
         finally:
             resp.close()
@@ -167,7 +222,7 @@ def apply_update(base_url, api_key, target_version, on_status=None):
         version = manifest.get("version")
         files = manifest.get("files") or []
         if not version or not files:
-            return "no-manifest"
+            return "manifest empty"
 
         # Don't re-pull a build that already crash-looped this device; wait for a
         # newer one. A different target clears the stale failed marker.
@@ -190,18 +245,17 @@ def apply_update(base_url, api_key, target_version, on_status=None):
 
         # Download + verify + compile EVERYTHING before touching a live file.
         for entry in changed:
-            if not _download_verify(base_url, api_key, entry):
+            error = _download_verify(base_url, api_key, entry)
+            if error:
                 _clean_temp()
-                return "verify-failed"
+                return error
 
         ordered = _swap_order(changed)
         # Back up current copies (a brand-new module has nothing to back up).
         for entry in ordered:
             name = entry["name"]
             try:
-                with open(name, "rb") as src:
-                    with open(OTA_BAK_DIR + "/" + name, "wb") as dst:
-                        dst.write(src.read())
+                _copy(name, OTA_BAK_DIR + "/" + name)
             except OSError:
                 pass
         # Marker BEFORE the swap, so an interrupted swap is still rolled back.
@@ -212,6 +266,6 @@ def apply_update(base_url, api_key, target_version, on_status=None):
         status("Updated - rebooting")
         return "updated"
     except Exception as e:
-        print(f"OTA: update failed: {e}")
+        print(f"OTA: update failed: {e!r}")
         _clean_temp()
-        return "error"
+        return f"error: {e!r}"

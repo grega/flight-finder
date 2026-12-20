@@ -405,6 +405,27 @@ def test_checkin_records_heartbeat_and_returns_control(client):
     assert d["lan_ip"] == "192.168.1.42"
 
 
+def test_checkin_records_then_clears_ota_error(client):
+    """A failed OTA attempt is stored (and capped), and cleared once the device
+    reports a check-in without one (eg. after the update succeeds)."""
+    client.post("/device/checkin", json={
+        "device_id": "dev1", "version": "1.0.1",
+        "ota_error": "1.0.2: error: MemoryError" + "x" * 1000,
+    })
+    err = fleet_store.list_devices()[0]["ota_error"]
+    assert err.startswith("1.0.2: error: MemoryError") and len(err) == 300
+    client.post("/device/checkin", json={"device_id": "dev1", "version": "1.0.2"})
+    assert fleet_store.list_devices()[0]["ota_error"] is None
+
+
+def test_fleet_html_shows_ota_error(client, monkeypatch):
+    monkeypatch.setattr("flight_service.ADMIN_TOKEN", "sekret")
+    fleet_store.record("dev-err", "Kitchen", "1.0.1", "203.0.113.7",
+                       ota_error="1.0.2: <MemoryError>")
+    html = client.get("/fleet", headers={"X-Admin-Token": "sekret"}).get_data(as_text=True)
+    assert "update failed: 1.0.2: &lt;MemoryError&gt;" in html  # shown, and escaped
+
+
 def test_checkin_falls_back_to_label_or_ip_without_device_id(client):
     r = client.post("/device/checkin", json={"label": "Legacy", "version": "1.0.0"})
     assert r.status_code == 200
@@ -599,6 +620,14 @@ def test_ota_publish_monotonic_and_malformed(client, monkeypatch):
     assert client.post("/ota/publish", headers=H, json={"version": "1.0.0", "files": {"a.py": "2\n"}}).status_code == 409
     assert client.post("/ota/publish", headers=H, json={"version": "x.y", "files": {"a.py": "2\n"}}).status_code == 400
     assert client.post("/ota/publish", headers=H, json={"version": "1.2.0", "files": "nope"}).status_code == 400
+
+
+def test_ota_publish_rejects_code_that_does_not_compile(client, monkeypatch):
+    monkeypatch.setattr("flight_service.ADMIN_TOKEN", "sek")
+    r = client.post("/ota/publish", headers={"X-Admin-Token": "sek"},
+                    json={"version": "1.1.0", "files": {"flight_display.py": "def broken(:\n"}})
+    assert r.status_code == 400 and "does not compile" in r.get_json()["error"]
+    assert fleet_store.get_meta("canary_version") is None  # nothing published
 
 
 def test_ota_publish_requires_admin(client, monkeypatch):

@@ -41,7 +41,7 @@ display.set_font("bitmap8")
 
 # Code version, reported in the API User-Agent and on /status. Bump this on
 # each `push.py all` deploy so a fleet view can tell which devices are current.
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 # Stable per-board id (full unique_id hex, ~16 chars) sent as X-Device-Id so the
 # API can de-dupe/identify devices even if two share the default USER_AGENT_ID.
@@ -73,6 +73,21 @@ class _LogBuffer:
             del self.buf[:overflow]
 
 _log_buffer = _LogBuffer(_LOG_BUFFER_BYTES)
+
+def _log_text():
+    """The captured log as text, for check-in uploads and main.py's recovery page.
+    The ring buffer trims whole bytes, so its start can land mid-way through a
+    multi-byte UTF-8 character (eg. from a non-ASCII airport name) - which makes
+    the whole decode fail - so skip any leading continuation bytes. If it still
+    can't be read (eg. MemoryError), say why rather than return an empty log."""
+    buf = _log_buffer.buf
+    start = 0
+    while start < 3 and start < len(buf) and (buf[start] & 0xC0) == 0x80:
+        start += 1
+    try:
+        return str(memoryview(buf)[start:], "utf-8")
+    except Exception as e:
+        return f"<logs unavailable: {e!r}>"
 
 def _install_log_capture():
     """Replace builtins.print so every print() also lands in _log_buffer. """
@@ -193,6 +208,8 @@ _CHECKIN_ACKS_FILE = "checkin_acks.txt"
 _last_checkin_ticks = None    # None => check in shortly after boot
 _latest_version = None        # server-advertised target version (for /status)
 _update_available = False
+_ota_error = None             # why the last OTA attempt failed; sent on check-in
+_OTA_ERROR_MAX_CHARS = 160
 _pending_send_logs_id = None  # a send-logs command awaiting its log upload
 
 # OTA markers (duplicated as plain strings from ota.py, so reading them here
@@ -660,17 +677,19 @@ def _ota_status_screen(msg):
 
 def _apply_ota(api_key, target_version):
     """Lazy-import the updater and try to install target_version. Reboots on a
-    successful swap; otherwise returns and we retry on the next check-in."""
+    successful swap; otherwise records why in _ota_error (reported on the next
+    check-in, so /fleet shows a stuck update) and retries next check-in."""
+    global _ota_error
     try:
         import ota
-    except Exception as e:
-        print(f"OTA: module unavailable: {e}")
-        return
-    try:
         result = ota.apply_update(API_URL, api_key, target_version, on_status=_ota_status_screen)
     except Exception as e:
-        print(f"OTA: apply failed: {e}")
-        return
+        result = f"updater unavailable: {e!r}"
+    if result in ("updated", "uptodate", "skipped-failed"):
+        _ota_error = None  # skipped-failed is reported separately, via ota_failed
+    else:
+        _ota_error = f"{target_version}: {result}"[:_OTA_ERROR_MAX_CHARS]
+        print(f"OTA: {_ota_error}")
     if result == "updated":
         print("OTA: rebooting into the new build")
         time.sleep(2)  # leave the "Updated" screen up briefly
@@ -723,12 +742,10 @@ def check_in(api_key):
             "last_crash": _read_last_crash() is not None,
             "ota_pending": None,
             "ota_failed": _ota_failed,
+            "ota_error": _ota_error,
         }
         if _pending_send_logs_id is not None:
-            try:
-                body["logs"] = bytes(_log_buffer.buf).decode()
-            except Exception:
-                body["logs"] = ""
+            body["logs"] = _log_text()
             ack.append(_pending_send_logs_id)
         body["ack"] = ack
 
