@@ -366,6 +366,25 @@ def test_fleet_store_insert_then_upsert():
     assert updated["first_seen"] == first["first_seen"]  # preserved
 
 
+def test_ensure_column_tolerates_concurrent_add():
+    """Two workers booting together can both see the column missing; the one
+    whose ALTER loses the race must not crash."""
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE t (a TEXT)")
+    conn.execute("ALTER TABLE t ADD COLUMN b TEXT")  # the other worker won
+
+    class StaleCheck:
+        """Reports the pre-race schema, like a check made before the other ALTER."""
+        def execute(self, sql, *args):
+            if sql.startswith("PRAGMA table_info"):
+                return [{"name": "a"}]
+            return conn.execute(sql, *args)
+
+    fleet_store._ensure_column(StaleCheck(), "t", "b", "TEXT")  # no raise
+
+
 def test_fleet_store_orders_by_last_seen():
     fleet_store.record("old", "Old", "1.0.0", "10.0.0.1")
     fleet_store.record("new", "New", "1.0.0", "10.0.0.2")

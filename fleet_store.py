@@ -42,7 +42,13 @@ def _ensure_column(conn, table, column, coltype):
     the next boot without a manual migration."""
     existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
     if column not in existing:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+        except sqlite3.OperationalError as e:
+            # Each gunicorn worker runs init_db at boot; another one can add the
+            # column between our check and the ALTER. That's the desired end state.
+            if "duplicate column name" not in str(e):
+                raise
 
 
 def init_db():
